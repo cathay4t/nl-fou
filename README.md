@@ -3,14 +3,14 @@
 ## To add a FOU listener
 
 ```rust
-use nl_fou::FouConfig;
+use nl_fou::{FouConfig, FouIpProtocol, IpProtocol};
 
 async fn add_fou_listener() -> Result<(), Box<dyn std::error::Error>> {
     let (conn, mut handle, _) = nl_fou::new_connection()?;
     tokio::spawn(conn);
 
     let mut config = FouConfig::new(5555);
-    config.ipproto = Some(17);
+    config.ipproto = Some(FouIpProtocol::Protocol(IpProtocol::Udp));
     handle.add(&config).await?;
     Ok(())
 }

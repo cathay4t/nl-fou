@@ -2,7 +2,7 @@
 
 use std::env::args;
 
-use nl_fou::FouConfig;
+use nl_fou::{FouConfig, FouIpProtocol, IpProtocol};
 
 #[tokio::main]
 async fn main() {
@@ -16,7 +16,7 @@ async fn main() {
     let port: u16 = argv[1].parse().expect("invalid port");
 
     let mut config = FouConfig::new(port);
-    config.ipproto = Some(17);
+    config.ipproto = Some(FouIpProtocol::Protocol(IpProtocol::Udp));
 
     let (connection, mut handle, _) = nl_fou::new_connection().unwrap();
     tokio::spawn(connection);

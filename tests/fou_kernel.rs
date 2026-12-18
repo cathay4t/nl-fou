@@ -14,8 +14,10 @@
 
 use std::process::Command;
 
-use netlink_packet_fou::FouAddressFamily;
-use nl_fou::{FouConfig, FouEncap, FouHandle};
+use nl_fou::{
+    FouAddressFamily, FouConfig, FouEncapType, FouHandle, FouIpProtocol,
+    IpProtocol,
+};
 
 /// Ports unlikely to be used by another listener. Every test uses its own
 /// port so that they can run in parallel.
@@ -28,7 +30,7 @@ const DUPLICATE_PORT: u16 = 15634;
 /// ipproto 17`.
 fn direct_config(port: u16) -> FouConfig {
     let mut config = FouConfig::new(port);
-    config.ipproto = Some(17);
+    config.ipproto = Some(FouIpProtocol::Protocol(IpProtocol::Udp));
     config
 }
 
@@ -36,7 +38,7 @@ fn direct_config(port: u16) -> FouConfig {
 /// the payload.
 fn gue_config(port: u16) -> FouConfig {
     let mut config = FouConfig::new(port);
-    config.encap = Some(FouEncap::Gue);
+    config.encap = Some(FouEncapType::Gue);
     config
 }
 
@@ -86,14 +88,17 @@ async fn add_get_delete() {
     let direct =
         find_port(&listeners, DIRECT_PORT).expect("direct listener not dumped");
     assert_eq!(direct.family, Some(FouAddressFamily::Ipv4));
-    assert_eq!(direct.encap, Some(FouEncap::Direct));
-    assert_eq!(direct.ipproto, Some(17));
+    assert_eq!(direct.encap, Some(FouEncapType::Direct));
+    assert_eq!(
+        direct.ipproto,
+        Some(FouIpProtocol::Protocol(IpProtocol::Udp))
+    );
     assert_eq!(direct.local, None);
     assert_eq!(direct.peer, None);
 
     let gue = find_port(&listeners, GUE_PORT).expect("gue listener not dumped");
     assert_eq!(gue.family, Some(FouAddressFamily::Ipv4));
-    assert_eq!(gue.encap, Some(FouEncap::Gue));
+    assert_eq!(gue.encap, Some(FouEncapType::Gue));
     // The kernel reports an ipproto of zero for GUE, the parser hides it.
     assert_eq!(gue.ipproto, None);
 

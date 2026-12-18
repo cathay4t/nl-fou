@@ -3,7 +3,8 @@
 use std::net::IpAddr;
 
 use netlink_packet_fou::{
-    FouAddressFamily, FouAttribute, FouCmd, FouEncap, FouMessage,
+    FouAddressFamily, FouAttribute, FouCmd, FouEncapType, FouIpProtocol,
+    FouMessage,
 };
 
 use crate::{ErrorKind, FouError};
@@ -21,10 +22,11 @@ pub struct FouConfig {
     pub port: Option<u16>,
     /// The address family, IPv4 by default.
     pub family: Option<FouAddressFamily>,
-    /// The encapsulation type, [FouEncap::Direct] by default.
-    pub encap: Option<FouEncap>,
-    /// The L4 protocol to receive, e.g. 17 for UDP.
-    pub ipproto: Option<u8>,
+    /// The encapsulation type, [FouEncapType::Direct] by default.
+    pub encap: Option<FouEncapType>,
+    /// The L4 protocol to receive, for example
+    /// [`IpProtocol::Udp`](netlink_packet_fou::IpProtocol::Udp).
+    pub ipproto: Option<FouIpProtocol>,
     /// The local address the listener binds to.
     pub local: Option<IpAddr>,
     /// The peer address.
@@ -38,12 +40,12 @@ pub struct FouConfig {
 }
 
 impl FouConfig {
-    /// Create a IPv4 FOU config with [FouEncap::Direct] encapsulation.
+    /// Create a IPv4 FOU config with [FouEncapType::Direct] encapsulation.
     pub fn new(port: u16) -> Self {
         Self {
             port: Some(port),
             family: Some(FouAddressFamily::Ipv4),
-            encap: Some(FouEncap::Direct),
+            encap: Some(FouEncapType::Direct),
             ..Default::default()
         }
     }
@@ -52,11 +54,11 @@ impl FouConfig {
     ///
     /// The address family defaults to
     /// [FouAddressFamily::Ipv4] and the encapsulation to
-    /// [FouEncap::Direct] when they are not set, as `ip fou` does.
+    /// [FouEncapType::Direct] when they are not set, as `ip fou` does.
     ///
     /// The configuration is validated as `ip fou` does: [FouCmd::Add]
-    /// requires either a non-zero `ipproto` or [FouEncap::Gue], the two can
-    /// not be combined, and a peer address and a peer port come in pairs.
+    /// requires either a non-zero `ipproto` or [FouEncapType::Gue], the two
+    /// can not be combined, and a peer address and a peer port come in pairs.
     pub fn build(&self, cmd: FouCmd) -> Result<FouMessage, FouError> {
         let port = self
             .port
@@ -66,20 +68,20 @@ impl FouConfig {
         }
 
         let family = self.family.unwrap_or(FouAddressFamily::Ipv4);
-        let encap = self.encap.unwrap_or(FouEncap::Direct);
+        let encap = self.encap.unwrap_or(FouEncapType::Direct);
 
-        if self.ipproto == Some(0) {
+        if self.ipproto == Some(FouIpProtocol::NoProtocol) {
             return Err(invalid_input("ipproto must not be zero"));
         }
 
         if cmd == FouCmd::Add {
             match (self.ipproto, encap) {
-                (None, FouEncap::Direct) => {
+                (None, FouEncapType::Direct) => {
                     return Err(invalid_input(
                         "either ipproto or gue is required to add a listener",
                     ));
                 }
-                (Some(_), FouEncap::Gue) => {
+                (Some(_), FouEncapType::Gue) => {
                     return Err(invalid_input(
                         "ipproto and gue can not be set together",
                     ));
@@ -95,15 +97,15 @@ impl FouConfig {
         let mut attributes = vec![
             FouAttribute::Port(port),
             FouAttribute::Family(family),
-            FouAttribute::Encap(encap),
+            FouAttribute::EncapType(encap),
         ];
 
         if self.remcsum_nopartial {
-            attributes.push(FouAttribute::RemcsumNopartial);
+            attributes.push(FouAttribute::RemCsumNoPartial);
         }
 
         if let Some(ipproto) = self.ipproto {
-            attributes.push(FouAttribute::Ipproto(ipproto));
+            attributes.push(FouAttribute::IpProtocol(ipproto));
         }
 
         if let Some(local) = self.local {
@@ -156,7 +158,7 @@ impl FouConfig {
             attributes.push(FouAttribute::IfIndex(ifindex));
         }
 
-        Ok(FouMessage { cmd, attributes })
+        Ok(FouMessage::from_parts(cmd, attributes))
     }
 }
 
@@ -167,9 +169,10 @@ impl From<FouMessage> for FouConfig {
             match attr {
                 FouAttribute::Port(v) => ret.port = Some(v),
                 FouAttribute::Family(v) => ret.family = Some(v),
-                FouAttribute::Encap(v) => ret.encap = Some(v),
-                FouAttribute::Ipproto(v) => ret.ipproto = Some(v),
-                FouAttribute::RemcsumNopartial => ret.remcsum_nopartial = true,
+                FouAttribute::EncapType(v) => ret.encap = Some(v),
+                FouAttribute::IpProtocol(FouIpProtocol::NoProtocol) => {}
+                FouAttribute::IpProtocol(v) => ret.ipproto = Some(v),
+                FouAttribute::RemCsumNoPartial => ret.remcsum_nopartial = true,
                 // The kernel reports an unspecified address, a zero peer
                 // port and a zero interface index for a listener which does
                 // not use them, `ip fou show` hides them as well.
@@ -200,7 +203,7 @@ impl From<FouMessage> for FouConfig {
         }
         // The kernel reports an ipproto of zero for a GUE listener, the
         // encapsulation carries the protocol of the payload.
-        if ret.encap == Some(FouEncap::Gue) {
+        if ret.encap == Some(FouEncapType::Gue) {
             ret.ipproto = None;
         }
         ret
@@ -215,15 +218,20 @@ fn invalid_input(msg: &str) -> FouError {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    use netlink_packet_fou::IpProtocol;
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    fn udp_protocol() -> FouIpProtocol {
+        FouIpProtocol::Protocol(IpProtocol::Udp)
+    }
 
     #[test]
     fn build_ipv4_config() {
         let config = FouConfig {
             port: Some(5555),
-            ipproto: Some(17),
+            ipproto: Some(udp_protocol()),
             local: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             peer: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
             peer_port: Some(6666),
@@ -233,19 +241,19 @@ mod tests {
 
         assert_eq!(
             config.build(FouCmd::Add).unwrap(),
-            FouMessage {
-                cmd: FouCmd::Add,
-                attributes: vec![
+            FouMessage::from_parts(
+                FouCmd::Add,
+                vec![
                     FouAttribute::Port(5555),
                     FouAttribute::Family(FouAddressFamily::Ipv4),
-                    FouAttribute::Encap(FouEncap::Direct),
-                    FouAttribute::Ipproto(17),
+                    FouAttribute::EncapType(FouEncapType::Direct),
+                    FouAttribute::IpProtocol(udp_protocol()),
                     FouAttribute::LocalV4(Ipv4Addr::new(10, 0, 0, 1)),
                     FouAttribute::PeerV4(Ipv4Addr::new(10, 0, 0, 2)),
                     FouAttribute::PeerPort(6666),
                     FouAttribute::IfIndex(3),
                 ],
-            }
+            )
         );
     }
 
@@ -254,7 +262,7 @@ mod tests {
         let config = FouConfig {
             port: Some(5555),
             family: Some(FouAddressFamily::Ipv6),
-            encap: Some(FouEncap::Gue),
+            encap: Some(FouEncapType::Gue),
             local: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
             remcsum_nopartial: true,
             ..FouConfig::new(5555)
@@ -262,23 +270,23 @@ mod tests {
 
         assert_eq!(
             config.build(FouCmd::Add).unwrap(),
-            FouMessage {
-                cmd: FouCmd::Add,
-                attributes: vec![
+            FouMessage::from_parts(
+                FouCmd::Add,
+                vec![
                     FouAttribute::Port(5555),
                     FouAttribute::Family(FouAddressFamily::Ipv6),
-                    FouAttribute::Encap(FouEncap::Gue),
-                    FouAttribute::RemcsumNopartial,
+                    FouAttribute::EncapType(FouEncapType::Gue),
+                    FouAttribute::RemCsumNoPartial,
                     FouAttribute::LocalV6(Ipv6Addr::LOCALHOST),
                 ],
-            }
+            )
         );
     }
 
     #[test]
     fn reject_mismatched_address_family() {
         let config = FouConfig {
-            ipproto: Some(17),
+            ipproto: Some(udp_protocol()),
             local: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
             ..FouConfig::new(5555)
         };
@@ -288,7 +296,7 @@ mod tests {
     #[test]
     fn reject_peer_without_peer_port() {
         let config = FouConfig {
-            ipproto: Some(17),
+            ipproto: Some(udp_protocol()),
             peer: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
             ..FouConfig::new(5555)
         };
@@ -298,7 +306,7 @@ mod tests {
     #[test]
     fn reject_peer_port_without_peer() {
         let config = FouConfig {
-            ipproto: Some(17),
+            ipproto: Some(udp_protocol()),
             peer_port: Some(6666),
             ..FouConfig::new(5555)
         };
@@ -315,8 +323,8 @@ mod tests {
     #[test]
     fn reject_ipproto_with_gue() {
         let config = FouConfig {
-            encap: Some(FouEncap::Gue),
-            ipproto: Some(17),
+            encap: Some(FouEncapType::Gue),
+            ipproto: Some(udp_protocol()),
             ..FouConfig::new(5555)
         };
         assert!(config.build(FouCmd::Add).is_err());
@@ -326,17 +334,22 @@ mod tests {
 
     #[test]
     fn reject_zero_ipproto() {
-        let config = FouConfig {
-            ipproto: Some(0),
-            ..FouConfig::new(5555)
-        };
-        assert!(config.build(FouCmd::Add).is_err());
+        for protocol in [
+            FouIpProtocol::NoProtocol,
+            FouIpProtocol::Protocol(IpProtocol::Hopopts),
+        ] {
+            let config = FouConfig {
+                ipproto: Some(protocol),
+                ..FouConfig::new(5555)
+            };
+            assert!(config.build(FouCmd::Add).is_err());
+        }
     }
 
     #[test]
     fn reject_zero_peer_port() {
         let config = FouConfig {
-            ipproto: Some(17),
+            ipproto: Some(udp_protocol()),
             peer: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
             peer_port: Some(0),
             ..FouConfig::new(5555)
@@ -356,28 +369,28 @@ mod tests {
 
     #[test]
     fn parse_message() {
-        let config = FouConfig::from(FouMessage {
-            cmd: FouCmd::Get,
-            attributes: vec![
+        let config = FouConfig::from(FouMessage::from_parts(
+            FouCmd::Get,
+            vec![
                 FouAttribute::Port(5555),
                 FouAttribute::Family(FouAddressFamily::Ipv6),
-                FouAttribute::Encap(FouEncap::Direct),
-                FouAttribute::RemcsumNopartial,
-                FouAttribute::Ipproto(17),
+                FouAttribute::EncapType(FouEncapType::Direct),
+                FouAttribute::RemCsumNoPartial,
+                FouAttribute::IpProtocol(udp_protocol()),
                 FouAttribute::LocalV6(Ipv6Addr::LOCALHOST),
                 FouAttribute::PeerV6(Ipv6Addr::LOCALHOST),
                 FouAttribute::PeerPort(6666),
                 FouAttribute::IfIndex(3),
             ],
-        });
+        ));
 
         assert_eq!(
             config,
             FouConfig {
                 port: Some(5555),
                 family: Some(FouAddressFamily::Ipv6),
-                encap: Some(FouEncap::Direct),
-                ipproto: Some(17),
+                encap: Some(FouEncapType::Direct),
+                ipproto: Some(udp_protocol()),
                 local: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
                 peer: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
                 peer_port: Some(6666),
@@ -391,36 +404,55 @@ mod tests {
     fn parse_gue_dump_hides_unset_properties() {
         // The kernel reports these attributes for every listener of a dump,
         // for a GUE listener they hold an unset value.
-        let config = FouConfig::from(FouMessage {
-            cmd: FouCmd::Get,
-            attributes: vec![
+        let config = FouConfig::from(FouMessage::from_parts(
+            FouCmd::Get,
+            vec![
                 FouAttribute::Family(FouAddressFamily::Ipv4),
                 FouAttribute::Port(5555),
                 FouAttribute::PeerPort(0),
-                FouAttribute::Ipproto(0),
-                FouAttribute::Encap(FouEncap::Gue),
+                FouAttribute::IpProtocol(FouIpProtocol::NoProtocol),
+                FouAttribute::EncapType(FouEncapType::Gue),
                 FouAttribute::IfIndex(0),
                 FouAttribute::LocalV4(Ipv4Addr::UNSPECIFIED),
                 FouAttribute::PeerV4(Ipv4Addr::UNSPECIFIED),
             ],
-        });
+        ));
 
         assert_eq!(
             config,
             FouConfig {
                 port: Some(5555),
                 family: Some(FouAddressFamily::Ipv4),
-                encap: Some(FouEncap::Gue),
+                encap: Some(FouEncapType::Gue),
                 ..Default::default()
             }
         );
     }
 
     #[test]
+    fn parse_and_rebuild_unknown_protocol() {
+        let protocol = FouIpProtocol::Protocol(IpProtocol::Other(253));
+        let message = FouMessage::from_parts(
+            FouCmd::Get,
+            vec![
+                FouAttribute::Port(5555),
+                FouAttribute::Family(FouAddressFamily::Ipv4),
+                FouAttribute::EncapType(FouEncapType::Direct),
+                FouAttribute::IpProtocol(protocol),
+            ],
+        );
+        let config = FouConfig::from(message.clone());
+        assert_eq!(config.ipproto, Some(protocol));
+        let rebuilt = config.build(FouCmd::Add).unwrap();
+        assert_eq!(rebuilt.cmd, FouCmd::Add);
+        assert_eq!(rebuilt.attributes, message.attributes);
+    }
+
+    #[test]
     fn message_can_be_applied_again() {
         let message = FouConfig {
             port: Some(5555),
-            ipproto: Some(17),
+            ipproto: Some(udp_protocol()),
             local: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             peer: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
             peer_port: Some(6666),

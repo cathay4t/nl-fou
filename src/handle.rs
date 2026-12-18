@@ -110,12 +110,13 @@ fn parse_nl_msg_stream(
                 let (header, payload) = reply_msg.into_parts();
                 match payload {
                     NetlinkPayload::InnerMessage(genl_msg) => {
-                        let (_genl_hdr, fou_msg) = genl_msg.into_parts();
+                        let (_genl_hdr, fou_msg, _family_id) =
+                            genl_msg.into_parts();
                         Some(Ok(fou_msg))
                     }
                     // An acknowledgement holds no error code and completes
                     // the request.
-                    NetlinkPayload::Error(err) if err.code.is_none() => None,
+                    NetlinkPayload::Error(err) if err.code == 0 => None,
                     NetlinkPayload::Error(err) => Some(Err(FouError::new(
                         ErrorKind::NetlinkError,
                         netlink_error_message(&err),
@@ -123,20 +124,17 @@ fn parse_nl_msg_stream(
                     ))),
                     // A dump reports its error code in the message which
                     // ends the dump.
-                    NetlinkPayload::Done(done) => {
-                        if done.code == 0 {
-                            None
-                        } else {
-                            Some(Err(FouError::new(
-                                ErrorKind::NetlinkError,
-                                format!(
-                                    "Netlink dump failed: {}",
-                                    io::Error::from_raw_os_error(-done.code)
-                                ),
-                                Some((*nl_msg).clone()),
-                            )))
-                        }
-                    }
+                    NetlinkPayload::Done(done) => match done.code {
+                        None | Some(0) => None,
+                        Some(code) => Some(Err(FouError::new(
+                            ErrorKind::NetlinkError,
+                            format!(
+                                "Netlink dump failed: {}",
+                                io::Error::from_raw_os_error(-code)
+                            ),
+                            Some((*nl_msg).clone()),
+                        ))),
+                    },
                     NetlinkPayload::Noop => None,
                     // An overrun message holds raw bytes of a message which
                     // could not be read, attach the request instead.
@@ -167,12 +165,10 @@ fn parse_nl_msg_stream(
 
 /// Describe a netlink error by its errno.
 fn netlink_error_message(err: &ErrorMessage) -> String {
-    match err.code {
-        Some(code) => format!(
-            "Netlink error: {}",
-            io::Error::from_raw_os_error(-code.get())
-        ),
-        None => "Netlink error: no error code".to_string(),
+    if err.code == 0 {
+        "Netlink error: no error code".to_string()
+    } else {
+        format!("Netlink error: {}", io::Error::from_raw_os_error(-err.code))
     }
 }
 
@@ -190,8 +186,6 @@ fn payload_type<I>(payload: &NetlinkPayload<I>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroI32;
-
     use futures_util::stream;
     use netlink_packet_core::{DoneMessage, ErrorMessage, NetlinkHeader};
     use netlink_packet_fou::FouAttribute;
@@ -201,10 +195,10 @@ mod tests {
     type NetlinkMsg = NetlinkMessage<GenlMessage<FouMessage>>;
 
     fn inner_message() -> NetlinkMsg {
-        NetlinkMessage::from(GenlMessage::from_payload(FouMessage {
-            cmd: FouCmd::Get,
-            attributes: vec![FouAttribute::Port(5555)],
-        }))
+        NetlinkMessage::from(GenlMessage::from_payload(FouMessage::from_parts(
+            FouCmd::Get,
+            vec![FouAttribute::Port(5555)],
+        )))
     }
 
     fn acknowledgement() -> NetlinkMsg {
@@ -216,7 +210,7 @@ mod tests {
 
     fn error(code: i32) -> NetlinkMsg {
         let mut error_message = ErrorMessage::default();
-        error_message.code = NonZeroI32::new(code);
+        error_message.code = code;
         NetlinkMessage::new(
             NetlinkHeader::default(),
             NetlinkPayload::Error(error_message),
@@ -224,11 +218,9 @@ mod tests {
     }
 
     fn done(code: i32) -> NetlinkMsg {
-        let mut done_message = DoneMessage::default();
-        done_message.code = code;
         NetlinkMessage::new(
             NetlinkHeader::default(),
-            NetlinkPayload::Done(done_message),
+            NetlinkPayload::Done(DoneMessage::new(code)),
         )
     }
 
